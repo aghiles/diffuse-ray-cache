@@ -365,7 +365,7 @@
     if (view === 'points' && run.cache && run.cache.count) {
       drawPoints(run.cache);
     }
-    /* Buckets in flight. */
+    /* Tiles in flight. */
     if (!run.done) {
       ctx.strokeStyle = 'rgba(255,255,255,0.85)';
       ctx.lineWidth = 1;

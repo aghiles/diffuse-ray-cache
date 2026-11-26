@@ -177,7 +177,7 @@
           <tr><td>Typical failure</td><td>Splotches, light leaks, popping in animation, all on directly visible surfaces.</td><td>Low-frequency blotchiness in indirect light, filtered by the diffuse lobe before reaching the eye.</td></tr>
           <tr><td>Direct lighting and textures</td><td>Computed separately; the cache only carries indirect irradiance.</td><td>Computed exactly at the camera hit; cached points carry direct and indirect light together.</td></tr>
           <tr><td>Progressive rendering</td><td>Order dependent; usually needs a prepass or a careful ordering to avoid visible seams.</td><td>Fills itself during progressive passes with sampled writes; the final pass reads only.</td></tr>
-          <tr><td>Multithreading</td><td>Records must be visible to all threads before dependent pixels; traditionally serial or locked.</td><td>Insertions are batched per bucket into a lock-free octree; threads never wait for each other.</td></tr>
+          <tr><td>Multithreading</td><td>Records must be visible to all threads before dependent pixels; traditionally serial or locked.</td><td>Insertions are batched into a lock-free octree once their rays have died; threads never wait for each other.</td></tr>
         </tbody>
       </table>
     </div>
@@ -239,7 +239,7 @@ wanted   = max(shadingSamples, 1) / 256      // seed undersampling
 perRay   = max(1, wanted)                    // first-hit branches per camera ray
 K        = max(1, wanted / perRay * 8)       // cache bounce oversampling</code></pre>
     <p>With 64 shading samples per pixel, the seed pass traces one camera ray per pixel, one branch at the first hit and two sub-paths at the cached bounce. With 256 or more, it traces one branch and eight sub-paths. Below 256 the cache gets cheaper and noisier rather than the prepass getting slower.</p>
-    <p>Points are not inserted one by one. Each bucket collects its new points, and when the bucket's rays have all died the batch is converted to a compact colour format and added to the octree in one call. That is the whole synchronisation story: threads append batches, readers never block.</p>
+    <p>Points are not inserted one by one. Each thread collects the points its rays create, and when those rays have all died the batch is converted to a compact colour format and added to the octree in one call. That is the whole synchronisation story: threads append batches, readers never block.</p>
   </div>
 </section>
 
@@ -359,14 +359,14 @@ K        = max(1, wanted / perRay * 8)       // cache bounce oversampling</code>
     <p>The cache has three modes, set by the render driver rather than by the tracer: <code>seed</code>, <code>progressive</code> and <code>read</code>. Which sequence of modes a frame goes through depends on whether it is a batch render or an interactive one.</p>
 
     <figure class="diagram">
-      <svg viewBox="0 0 760 230" role="img" aria-label="Two timelines. Batch: a seed pass that only writes, then final buckets that only read. Live: three progressive passes at 16, 8 and 4 pixel blocks that write a sampled fraction and read, then a final pass that only reads.">
+      <svg viewBox="0 0 760 230" role="img" aria-label="Two timelines. Batch: a seed pass that only writes, then a final pass that only reads. Live: three progressive passes at 16, 8 and 4 pixel blocks that write a sampled fraction and read, then a final pass that only reads.">
         <g font-family="IBM Plex Mono, monospace" font-size="12" fill="currentColor">
           <text x="20" y="30" font-size="13" font-weight="500">Batch</text>
           <rect x="90" y="44" width="150" height="40" rx="3" class="svg-cache-soft" stroke="currentColor"/>
           <text x="165" y="61" text-anchor="middle">seed pass</text>
           <text x="165" y="77" text-anchor="middle" font-size="11">write only</text>
           <rect x="250" y="44" width="480" height="40" rx="3" class="svg-surface" stroke="currentColor"/>
-          <text x="490" y="61" text-anchor="middle">final buckets</text>
+          <text x="490" y="61" text-anchor="middle">final pass</text>
           <text x="490" y="77" text-anchor="middle" font-size="11">read only · misses are traced</text>
           <text x="90" y="104" class="svg-muted" font-size="11">1 camera ray/pixel · shading ÷ 256 · bounce × K</text>
           <line x1="245" y1="40" x2="245" y2="92" stroke="currentColor" stroke-dasharray="3 3"/>
@@ -391,11 +391,11 @@ K        = max(1, wanted / perRay * 8)       // cache bounce oversampling</code>
     </figure>
 
     <h3>Batch: seed, then read</h3>
-    <p>Before the first bucket of the real frame, the driver sets the cache to <code>seed</code> and runs a prepass over the whole image at one camera ray per pixel. Shading samples are divided by 256, so very few first bounces are traced, and the bounce that gets cached is oversampled by K. The prepass image is displayed as it comes in (that is the dim, grainy frame you see before buckets start), and its points are inserted bucket by bucket. In a cloud or collective render the caches of all peers are serialised and exchanged at this point, so every machine starts the real frame with the same cache. The driver then sets <code>read</code> and renders buckets at full quality. No point is ever written again for this frame.</p>
+    <p>Before the first ray of the real frame, the driver sets the cache to <code>seed</code> and runs a prepass over the whole image at one camera ray per pixel. Shading samples are divided by 256, so very few first bounces are traced, and the bounce that gets cached is oversampled by K. The prepass image is displayed as it comes in (that is the dim, grainy frame you see before the real frame starts), and its points are inserted as their rays die. In a cloud or collective render the caches of all peers are serialised and exchanged at this point, so every machine starts the real frame with the same cache. The driver then sets <code>read</code> and renders the frame at full quality. No point is ever written again for this frame.</p>
 
     <h3>Live: progressive, then read</h3>
     <p>An interactive session has no time for a prepass. The driver sets <code>progressive</code> and renders the usual coarse passes. In that mode the write filter keeps only a random 1/250 of diffuse candidates (1/20 for subsurface), which stops the cache from filling with redundant points while passes repeat over the same pixels. Reads are allowed as soon as the cache has anything in it, so the coarse passes get faster as they go. When the final full-resolution pass begins, the driver switches to <code>read</code>. The final pass is equivalent to a batch frame: wherever the cache is too sparse, rays are simply traced.</p>
-    <div class="note blue">Mode changes are a single shared variable guarded against redundant writes, because every bucket of the last pass asks for the switch. The switch to read mode also doubles as the moment the full-resolution environment sampler is installed after a progressive render.</div>
+    <div class="note blue">Mode changes are a single shared variable guarded against redundant writes, because every thread of the last pass asks for the switch. The switch to read mode also doubles as the moment the full-resolution environment sampler is installed after a progressive render.</div>
   </div>
 </section>
 
@@ -407,20 +407,20 @@ K        = max(1, wanted / perRay * 8)       // cache bounce oversampling</code>
     <h3>State</h3>
     <dl class="terms">
       <dt>two caches</dt><dd>One point cache each for diffuse and subsurface, created with the tracer when caching is enabled and the matching bit of a type mask is set. (The mask has a third bit for an experimental hair cache, off by default and not covered here.)</dd>
-      <dt>cache mode</dt><dd><code>seed</code>, <code>progressive</code> or <code>read</code>, changed only by the render driver under a mutex, with a cheap early-out because every bucket of the final pass requests the same switch.</dd>
+      <dt>cache mode</dt><dd><code>seed</code>, <code>progressive</code> or <code>read</code>, changed only by the render driver under a mutex, with a cheap early-out because every thread of the final pass requests the same switch.</dd>
       <dt>cache categories</dt><dd>One output mask per light category that must survive a cache read. The channel count is that number plus one when relighting is enabled; it sets the colour width of every point and of the octree.</dd>
       <dt>per-ray cache entry</dt><dd>Index of the pending point this ray feeds, or none. Camera rays start with none. Copied to every hit the ray produces, including environment and volume hits.</dd>
       <dt>per-hit flags</dt><dd>Refractive and transparent are set from the shader group when a hit is accepted, before shading, so that the cache filters can run without executing the shader.</dd>
-      <dt>per-bucket point list</dt><dd>The bucket's pending points, allocated from a fragment allocator sized for the channel count. Nothing reaches the shared octree before the bucket's rays are all dead.</dd>
+      <dt>pending point list</dt><dd>The points created by the rays in flight, allocated from a fragment allocator sized for the channel count. Nothing reaches the shared octree before those rays are all dead.</dd>
       <dt>a pending point</dt><dd>Position, normal, the saved parent weight, the transmission, the target cache and a variable-length array of accumulated colours, one per channel.</dd>
     </dl>
 
-    <h3>One bucket, step by step</h3>
+    <h3>One ray, step by step</h3>
     <figure class="diagram">
-      <svg viewBox="0 0 800 330" role="img" aria-label="Flow of one bucket: intersect a packet, try the cache for each hit; on a hit produce emission closures; otherwise shade, decide with the write filter whether to create a point, parse closures, accumulate emission into the point and reapply the parent weight, sample closures into new rays that inherit the cache entry, loop; when the buffers are empty, insert the batch into the octree.">
+      <svg viewBox="0 0 800 330" role="img" aria-label="Flow of one ray: intersect it, try the cache at the hit; on a hit produce emission closures; otherwise shade, decide with the write filter whether to create a point, parse closures, accumulate emission into the point and reapply the parent weight, sample closures into new rays that inherit the cache entry, loop; when the buffers are empty, insert the batch into the octree.">
         <g font-family="IBM Plex Mono, monospace" font-size="11" fill="currentColor">
           <rect x="20" y="40" width="130" height="40" rx="3" class="svg-surface" stroke="currentColor"/>
-          <text x="85" y="64" text-anchor="middle">intersect packet</text>
+          <text x="85" y="64" text-anchor="middle">intersect ray</text>
           <line x1="150" y1="60" x2="190" y2="60" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
           <rect x="190" y="40" width="200" height="40" rx="3" class="svg-surface" stroke="currentColor"/>
           <text x="290" y="57" text-anchor="middle">try the cache</text>
@@ -456,19 +456,19 @@ K        = max(1, wanted / perRay * 8)       // cache bounce oversampling</code>
           <rect x="20" y="290" width="340" height="30" rx="3" class="svg-cache-soft" stroke="currentColor"/>
           <text x="190" y="309" text-anchor="middle">convert to HSV32 → insert batch into the octree</text>
           <line x1="85" y1="247" x2="85" y2="290" stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr)"/>
-          <text x="95" y="283" class="svg-muted" font-size="10">bucket done</text>
+          <text x="95" y="283" class="svg-muted" font-size="10">all rays dead</text>
         </g>
       </svg>
-      <figcaption>The cache touches four places in the bucket loop: before shading (read), right after shading (write decision), at every emission closure (accumulate) and once per bucket (insert).</figcaption>
+      <figcaption>The cache touches four places in the ray loop: before shading (read), right after shading (write decision), at every emission closure (accumulate) and once the rays have died (insert).</figcaption>
     </figure>
 
     <ol>
-      <li><strong>Intersection.</strong> A packet of rays is traced. Each hit copies the cache entry from its ray and gets its material flags from the shader group.</li>
+      <li><strong>Intersection.</strong> A ray is traced. The hit copies the cache entry from its ray and gets its material flags from the shader group.</li>
       <li><strong>Read attempt.</strong> The cache is consulted before the shader. The read filter picks a cache or none. The lookup normal is the normal of the side being looked at, the radius is the footprint <code>base width + distance · growth</code> times ¼ (diffuse) or 1/20 (subsurface). On success the shader is skipped: one emission closure per light category is built from the decoded colours, multiplied by the ray's output weight and masked by the ray's outputs, plus a transparent closure if the stored transmission is not black. Hits and misses are counted per cache in the thread statistics.</li>
       <li><strong>Shading and write decision.</strong> On a miss, the shader runs. Then the write filter decides. If it returns a cache: the shading oversampling is multiplied by the cache bounce oversampling, a pending point is constructed (which saves the ray's output weight and resets it to one), the hit's cache entry is set to its index, and the pointer that receives the shader's transparency is redirected into the point.</li>
       <li><strong>Emission.</strong> For every emission closure of a hit with a cache entry: the closure weight is accumulated into the point under the matching categories (or routed through deferred relighting contributions when the ray belongs to a relighting pass), and then multiplied by the saved parent weight before the usual clamping and output. Volume emission along a ray with a cache entry is accumulated the same way, which is how indirect volume incandescence enters the cache.</li>
       <li><strong>New rays.</strong> A child ray copies the hit's cache entry. A transparency ray copies the parent ray's entry instead of the hit's: a transparency ray spawned at the point being cached is too view dependent to store and would be traced again in read mode anyway, while transparency met deeper in the sub-paths is legitimately part of the point's colour. Rays that skip caching this way get the parent weight reapplied so the prepass image stays correct. Subsurface exits similarly fold the random-walk transmission into the saved parent weight instead of into the closures, so a cached exit stores irradiance independent of the path that reached it.</li>
-      <li><strong>Insertion.</strong> When the bucket's buffers are empty, relighting contributions that were deferred are flushed into their points, then the list is split by target cache, each colour is converted to HSV32 and one batch per cache is appended to its octree.</li>
+      <li><strong>Insertion.</strong> When no rays are left in flight, relighting contributions that were deferred are flushed into their points, then the list is split by target cache, each colour is converted to HSV32 and one batch per cache is appended to its octree.</li>
     </ol>
 
     <h3>Sampling in the seed pass</h3>
@@ -607,11 +607,11 @@ K        = max(1, wanted / perRay * 8)       // cache bounce oversampling</code>
 
     <h3>What to look for</h3>
     <ul>
-      <li><strong>Batch + cache</strong> shows the dim seed frame first, then buckets in read mode. Ray casts per bucket drop sharply because most first-bounce rays stop at a cached point. Switch to the coverage view to see which pixels were served.</li>
+      <li><strong>Batch + cache</strong> shows the dim seed frame first, then the frame in read mode. Ray casts drop sharply because most first-bounce rays stop at a cached point. Switch to the coverage view to see which pixels were served.</li>
       <li><strong>Live + cache</strong> starts no faster than live without the cache, because the cache is empty. The coarse passes write a sampled fraction and start reading immediately; by the final pass the hit rate is high. The cache points view shows the sparse progressive cache against the dense seed-pass one.</li>
       <li><strong>The plateau.</strong> Both cached curves level off above the brute-force curves, because the nearest-point reuse is an approximation. Raise K or lower the search radius and the plateau drops, at the cost of seed time or hit rate.</li>
       <li><strong>The mirror.</strong> Its pixels are always brute force at depth 1, so the reflected checkerboard converges at the no-cache rate in every mode. In the coverage view the mirror is dark for that reason. The floor and walls around it receive its reflection through cached points that each remember one direction, as described in the specular section. Caustic paths are cut in every mode, so there are no fireflies to freeze into points.</li>
-      <li><strong>Threads.</strong> Change the worker count and run again. Points written by one worker are broadcast to all others when the bucket finishes, which is also how a distributed render synchronises its peers after the prepass.</li>
+      <li><strong>Threads.</strong> Change the worker count and run again. Points written by one worker are broadcast to all others when its rays have died, which is also how a distributed render synchronises its peers after the prepass.</li>
       <li><strong>Shading cost.</strong> A cache hit saves a shader call and everything below it. The toy's real shading is a Lambert lobe and one light sample, about as cheap as the lookup that replaces it, so with <em>Shading cost</em> set to free the wall-clock gain comes only from the shorter paths. In production a shader call runs OSL networks, texture lookups and a light sampler over many lights, costing tens of ray casts. Raise the cost to 16 or 64 and run all four again: the shader-call column is what the cache is really buying, and the time curves separate accordingly. The error side transfers regardless: each cached point averages K sub-paths, so a read is worth K fresh paths.</li>
     </ul>
   </div>
@@ -634,7 +634,7 @@ K        = max(1, wanted / perRay * 8)       // cache bounce oversampling</code>
           <tr><td>Normal penalty</td><td>d² += density⁻¹ · ((1 − N·N′) · penalty)², penalty 1; reject N·N′ ≤ 0.01</td><td>same formula with the grid cell as density estimate</td></tr>
           <tr><td>Once per path</td><td>A per-ray cache entry index blocks descendants</td><td><code>ancestorCached</code> flag in the recursion</td></tr>
           <tr><td>Weight handling</td><td>Parent weight saved in the point, reapplied on output</td><td>Implicit: the recursion returns Lo</td></tr>
-          <tr><td>Insertion</td><td>End of each bucket</td><td>End of each tile job, broadcast to all workers</td></tr>
+          <tr><td>Insertion</td><td>When the rays that created them have died</td><td>End of each tile job, broadcast to all workers</td></tr>
           <tr><td>Shading samples</td><td>First-hit branching, per camera ray = shading ÷ pixel samples</td><td>same</td></tr>
           <tr><td>Specular rays</td><td>Never read or write (ray type filter)</td><td>same</td></tr>
           <tr><td>Refractive surfaces</td><td>Diffuse rays landing on a refractive shader never read or write</td><td>No glass in the scene</td></tr>
