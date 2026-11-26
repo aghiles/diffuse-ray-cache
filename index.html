@@ -1,0 +1,681 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Diffuse Ray Cache</title>
+<meta name="description" content="Living documentation of the diffuse ray cache: a radiance cache for path-traced global illumination, with a Cornell box you can render in batch and live modes, with and without the cache.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Serif:wght@400;500&display=swap">
+<link rel="stylesheet" href="css/site.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="inner">
+    <a class="brand" href="#top">Diffuse Ray Cache <span>LIVING DOCS</span></a>
+    <nav class="site-nav" aria-label="Sections">
+      <a href="#what">What it is</a>
+      <a href="#versus">Versus irradiance caching</a>
+      <a href="#write">Writing</a>
+      <a href="#read">Reading</a>
+      <a href="#specular">Specular</a>
+      <a href="#modes">Batch and live</a>
+      <a href="#tracer">Inside a production tracer</a>
+      <a href="#caches">The two caches</a>
+      <a href="#lab">Lab</a>
+      <a href="#mapping">Toy vs production</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+
+<section class="band hero">
+  <div class="reading">
+    <div class="eyebrow">Renderer internals · path tracing · caching</div>
+    <h1>The Diffuse Ray Cache</h1>
+    <p class="lede">A radiance cache that lets a path tracer stop at the first diffuse bounce. How it is filled, how it is read, why it is not an irradiance cache, and a Cornell box you can render in all four modes to watch the speed difference.</p>
+    <div class="hero-meta">
+      <span>The mechanism of a production path tracer</span>
+      <span>Toy renderer: plain JavaScript, no dependencies</span>
+    </div>
+  </div>
+</section>
+
+<section class="band section" id="what">
+  <div class="reading">
+    <h2>What it is</h2>
+    <p>A path tracer spends most of its rays after the first bounce. The camera ray hits a surface, the shader asks for indirect light, and a diffuse bounce ray goes off to find it. That bounce ray lands somewhere, shades, bounces again, and so on until the path dies. The expensive part of the image, and the noisiest, is everything that happens after the first diffuse bounce.</p>
+    <p>The diffuse ray cache records what those bounce rays found. When a diffuse bounce ray lands on a surface, the renderer can store a point there: position, normal, and the <strong>outgoing radiance</strong> that the rest of the path eventually delivered back to it. Later bounce rays that land near a stored point, with a compatible normal, read the stored radiance and stop. They never shade, never trace a light sample, never bounce again.</p>
+    <p>Camera hits are never cached, and neither is anything a specular ray sees. Everything the viewer sees directly or in a mirror stays exact: visibility, textures, direct lighting and shadows are computed by brute force for every pixel sample. What is reused is the light coming back along diffuse secondary rays, and that light is already blurred by the diffuse lobe that requested it.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 760 310" role="img" aria-label="Two panels. Seed pass: a camera ray hits the floor, a diffuse bounce ray hits the wall, several sub-paths leave that hit and their result is stored as outgoing radiance. Final pass: the same bounce ray lands near a stored point, reads its radiance and the path ends.">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <g fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="12">
+          <!-- left panel: write -->
+          <text x="40" y="26" font-size="13" font-weight="500">Seed pass: write</text>
+          <line x1="40" y1="250" x2="340" y2="250" stroke="currentColor" stroke-width="1.5"/>
+          <line x1="310" y1="60" x2="310" y2="250" stroke="currentColor" stroke-width="1.5"/>
+          <polygon points="40,100 58,108 58,116 40,124" fill="currentColor"/>
+          <line x1="58" y1="112" x2="160" y2="250" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <circle cx="160" cy="250" r="4.5" class="svg-accent"/>
+          <text x="160" y="274" text-anchor="middle" fill="currentColor">primary hit · shaded exactly, never cached</text>
+          <line x1="160" y1="250" x2="310" y2="150" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <text x="208" y="192" fill="currentColor">diffuse bounce</text>
+          <g class="svg-muted-stroke" stroke-width="1.2" fill="none">
+            <line x1="310" y1="150" x2="236" y2="86" marker-end="url(#arr)"/>
+            <line x1="310" y1="150" x2="212" y2="128" marker-end="url(#arr)"/>
+            <line x1="310" y1="150" x2="262" y2="62" marker-end="url(#arr)"/>
+          </g>
+          <circle cx="310" cy="150" r="7" class="svg-cache"/>
+          <text x="226" y="48" class="svg-muted">K sub-paths + light samples</text>
+          <text x="322" y="146" fill="currentColor">store</text>
+          <text x="322" y="162" fill="currentColor">Lo(P, N)</text>
+          <!-- right panel: read -->
+          <g transform="translate(400,0)">
+            <text x="40" y="26" font-size="13" font-weight="500">Final pass: read</text>
+            <line x1="40" y1="250" x2="340" y2="250" stroke="currentColor" stroke-width="1.5"/>
+            <line x1="240" y1="60" x2="240" y2="250" stroke="currentColor" stroke-width="1.5"/>
+            <polygon points="40,100 58,108 58,116 40,124" fill="currentColor"/>
+            <line x1="58" y1="112" x2="150" y2="250" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+            <circle cx="150" cy="250" r="4.5" class="svg-accent"/>
+            <text x="150" y="274" text-anchor="middle" fill="currentColor">primary hit · still shaded exactly</text>
+            <line x1="150" y1="250" x2="240" y2="160" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+            <circle cx="240" cy="160" r="26" fill="none" class="svg-accent-stroke" stroke-dasharray="4 3" stroke-width="1.2"/>
+            <circle cx="240" cy="124" r="5" class="svg-cache"/>
+            <circle cx="240" cy="150" r="5" class="svg-cache"/>
+            <circle cx="240" cy="196" r="5" class="svg-cache"/>
+            <circle cx="240" cy="222" r="5" class="svg-cache"/>
+            <circle cx="240" cy="150" r="9" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <text x="252" y="100" fill="currentColor" font-size="11">search radius</text>
+            <text x="252" y="114" fill="currentColor" font-size="11">= ¼ footprint</text>
+            <line x1="256" y1="118" x2="250" y2="138" stroke="currentColor" stroke-width="1"/>
+            <text x="252" y="160" fill="currentColor">nearest point:</text>
+            <text x="252" y="176" fill="currentColor">read Lo, stop</text>
+            <text x="60" y="70" class="svg-muted">no further bounce,</text>
+            <text x="60" y="86" class="svg-muted">no light sample</text>
+          </g>
+        </g>
+      </svg>
+      <figcaption>One path, two moments in its life. While the cache is being filled, the first diffuse bounce becomes a small branching point whose result is stored. Once the cache exists, the same bounce ends at the nearest stored point. The camera hit is shaded by brute force in both cases.</figcaption>
+    </figure>
+
+    <h3>Four properties that define it</h3>
+    <ul>
+      <li><strong>It stores radiance, not irradiance.</strong> A point holds the light leaving the surface toward the ray that found it, albedo included, per light category. Reading it is like hitting a small emitter.</li>
+      <li><strong>It returns one point, never an interpolation.</strong> The lookup is a nearest-neighbour search under a normal-penalised distance within a radius derived from the ray footprint. No weights, no gradients, no blending.</li>
+      <li><strong>A miss costs nothing but time.</strong> When no point qualifies, the ray shades normally and continues. The cache can only speed the render up; a sparse cache does not produce artifacts, only a slower frame.</li>
+      <li><strong>It is biased, one bounce away.</strong> Reusing a neighbour's radiance is an approximation. The error is hidden under the cosine lobe of the diffuse bounce that asked for it and never touches what the camera sees directly.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band section" id="versus">
+  <div class="reading">
+    <h2>Why it is not an irradiance cache</h2>
+    <p>Both techniques cache diffuse interreflection, and both were built to make indirect light affordable, so the confusion is natural. They differ on every axis that matters: where the samples live, what they store, how they are reconstructed, and what goes wrong when they fail.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 760 270" role="img" aria-label="Left: an irradiance cache keeps records on the directly visible floor and interpolates several of them to shade a camera hit. Right: the diffuse ray cache keeps records on secondary surfaces, the camera hit is shaded exactly and a single nearest record answers the bounce ray.">
+        <g fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="12">
+          <text x="40" y="26" font-size="13" font-weight="500">Irradiance cache</text>
+          <line x1="40" y1="230" x2="340" y2="230" stroke="currentColor" stroke-width="1.5"/>
+          <line x1="310" y1="60" x2="310" y2="230" stroke="currentColor" stroke-width="1.5"/>
+          <polygon points="40,90 58,98 58,106 40,114" fill="currentColor"/>
+          <line x1="58" y1="102" x2="180" y2="230" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <g class="svg-cache">
+            <circle cx="110" cy="230" r="5"/><circle cx="150" cy="230" r="5"/><circle cx="212" cy="230" r="5"/><circle cx="258" cy="230" r="5"/>
+          </g>
+          <circle cx="180" cy="230" r="4.5" class="svg-accent"/>
+          <g fill="none" class="svg-accent-stroke" stroke-width="1.2">
+            <path d="M150,225 Q165,196 180,225"/>
+            <path d="M212,225 Q196,196 180,225"/>
+            <path d="M110,225 Q145,168 180,225"/>
+            <path d="M258,225 Q219,168 180,225"/>
+          </g>
+          <text x="180" y="254" text-anchor="middle">records on visible surfaces</text>
+          <text x="54" y="150" class="svg-muted">pixel = albedo · Σ wᵢ Eᵢ / π</text>
+          <text x="54" y="168" class="svg-muted">weights, gradients, error radius</text>
+
+          <g transform="translate(400,0)">
+            <text x="40" y="26" font-size="13" font-weight="500">Diffuse ray cache</text>
+            <line x1="40" y1="230" x2="340" y2="230" stroke="currentColor" stroke-width="1.5"/>
+            <line x1="310" y1="60" x2="310" y2="230" stroke="currentColor" stroke-width="1.5"/>
+            <polygon points="40,90 58,98 58,106 40,114" fill="currentColor"/>
+            <line x1="58" y1="102" x2="180" y2="230" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+            <circle cx="180" cy="230" r="4.5" class="svg-accent"/>
+            <line x1="180" y1="230" x2="310" y2="140" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+            <g class="svg-cache">
+              <circle cx="310" cy="96" r="5"/><circle cx="310" cy="128" r="5"/><circle cx="310" cy="172" r="5"/><circle cx="310" cy="204" r="5"/>
+              <circle cx="260" cy="230" r="5"/><circle cx="130" cy="230" r="5"/>
+            </g>
+            <circle cx="310" cy="128" r="9" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <text x="180" y="254" text-anchor="middle">exact shading at the camera hit</text>
+            <text x="54" y="150" class="svg-muted">pixel = direct + albedo · Lo(nearest)</text>
+            <text x="54" y="168" class="svg-muted">one record, no blending</text>
+          </g>
+        </g>
+      </svg>
+      <figcaption>The irradiance cache amortises the first hit across pixels and must interpolate to hide its sparse records on surfaces the viewer looks at. The diffuse ray cache leaves the first hit to brute force and amortises everything behind it, where a single nearest record is good enough.</figcaption>
+    </figure>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th></th><th>Irradiance cache (Ward 1988 and descendants)</th><th>Diffuse ray cache</th></tr></thead>
+        <tbody>
+          <tr><td>Where records live</td><td>At primary (camera-visible) hits, often also deeper.</td><td>Only at hits of bounce rays, depth ≥ 1. Never at camera hits.</td></tr>
+          <tr><td>What is stored</td><td>Irradiance E, usually with rotational and translational gradients, plus an error radius.</td><td>Outgoing radiance Lo (albedo applied), one colour per light category, plus the surface transmission.</td></tr>
+          <tr><td>Reconstruction</td><td>Weighted blend of all records whose error radius covers the point; extrapolated with gradients.</td><td>The single nearest record under a normal-penalised distance, inside a radius set by the ray footprint.</td></tr>
+          <tr><td>When nothing qualifies</td><td>A new record is computed on the spot, usually with hemisphere sampling.</td><td>The ray is shaded and traced normally. No artifact, just a slower path.</td></tr>
+          <tr><td>Typical failure</td><td>Splotches, light leaks, popping in animation, all on directly visible surfaces.</td><td>Low-frequency blotchiness in indirect light, filtered by the diffuse lobe before reaching the eye.</td></tr>
+          <tr><td>Direct lighting and textures</td><td>Computed separately; the cache only carries indirect irradiance.</td><td>Computed exactly at the camera hit; cached points carry direct and indirect light together.</td></tr>
+          <tr><td>Progressive rendering</td><td>Order dependent; usually needs a prepass or a careful ordering to avoid visible seams.</td><td>Fills itself during progressive passes with sampled writes; the final pass reads only.</td></tr>
+          <tr><td>Multithreading</td><td>Records must be visible to all threads before dependent pixels; traditionally serial or locked.</td><td>Insertions are batched per bucket into a lock-free octree; threads never wait for each other.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>The practical consequence for a renderer team: the diffuse ray cache does not change the appearance of anything the camera sees directly, and it cannot produce an image that is worse than brute force, only one that converges faster. Its tuning knobs are about speed (how dense, how far to search) rather than about hiding artifacts.</p>
+  </div>
+</section>
+
+<section class="band section" id="write">
+  <div class="reading">
+    <h2>Writing a point</h2>
+    <p>Deciding to cache a hit is a filter, one function in the production tracer; the toy renderer mirrors it. A hit is a candidate only if all of the following hold:</p>
+    <ul>
+      <li>the incident ray is a <strong>diffuse</strong> or subsurface ray, not a shadow ray and not a photon;</li>
+      <li>its depth is at least 1, so camera hits never qualify;</li>
+      <li>no ancestor of the ray already created a point: <strong>a path writes at most once</strong>;</li>
+      <li>the hit is a real surface: not an environment, not a light, not glass, not a volume;</li>
+      <li>the cache mode allows writing: always in the seed pass, with probability 1/250 in progressive mode, never in read mode. While the cache is still empty, every candidate is written.</li>
+    </ul>
+    <p>Subsurface rays have one more rule: only the exit point of the random walk is cached, because that is where the irradiance of the walk becomes meaningful.</p>
+
+    <h3>The weight trick</h3>
+    <p>A production path tracer is not recursive. Rays live in buffers, carry a throughput weight, and emission found anywhere along the path is multiplied by that weight and splatted to the pixel. A cached point has to hold the light <em>as seen from the cached hit</em>, independent of the particular camera path that discovered it. So when a point is created, the renderer saves the ray's current weight into the point and resets the ray's weight to one. Every descendant inherits the cache entry index. When a descendant finds emission, two things happen: the emission is accumulated into the point with weight one, and it is multiplied by the saved weight before going to the pixel. The prepass image stays correct and the cache holds a path-independent value.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 760 210" role="img" aria-label="A chain of hits from the camera to an emitter. At the cached hit the ray weight w1 is saved and reset to one. Emission found later is added to the cache with weight one and to the pixel multiplied by w1.">
+        <g fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="12">
+          <polygon points="30,74 48,82 48,90 30,98" fill="currentColor"/>
+          <line x1="48" y1="86" x2="150" y2="86" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <circle cx="160" cy="86" r="7" class="svg-accent"/>
+          <text x="160" y="118" text-anchor="middle">camera hit</text>
+          <text x="160" y="134" text-anchor="middle" class="svg-muted">w = albedo₀</text>
+          <line x1="167" y1="86" x2="330" y2="86" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <text x="248" y="76" text-anchor="middle" class="svg-muted">diffuse bounce</text>
+          <circle cx="340" cy="86" r="9" class="svg-cache"/>
+          <text x="340" y="118" text-anchor="middle">cached hit</text>
+          <text x="340" y="134" text-anchor="middle" class="svg-muted">save w₁, set w = 1</text>
+          <line x1="349" y1="86" x2="500" y2="86" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <text x="425" y="76" text-anchor="middle" class="svg-muted">w = albedo₁</text>
+          <circle cx="510" cy="86" r="7" class="svg-accent"/>
+          <text x="510" y="118" text-anchor="middle">later hit</text>
+          <line x1="517" y1="86" x2="640" y2="86" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <rect x="648" y="70" width="80" height="32" rx="3" class="svg-surface" stroke="currentColor"/>
+          <text x="688" y="91" text-anchor="middle">emission E</text>
+          <path d="M688,102 C688,170 420,170 352,170" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+          <text x="520" y="162" text-anchor="middle">cache point += E · w · 1</text>
+          <path d="M688,102 C688,200 250,200 168,200" fill="none" stroke="currentColor" stroke-width="1.2" marker-end="url(#arr)"/>
+          <text x="470" y="194" text-anchor="middle">pixel += E · w · w₁</text>
+          <text x="40" y="200" class="svg-muted">(toy: recursion returns Lo directly)</text>
+        </g>
+      </svg>
+      <figcaption>Removing the parent weight at the cached hit makes the stored value a property of the surface point, not of the path. The toy renderer is recursive, so its <code>radiance()</code> function returns the same quantity without bookkeeping.</figcaption>
+    </figure>
+
+    <h3>Oversampling the cached bounce</h3>
+    <p>A single sub-path gives a very noisy estimate of Lo. When a hit is chosen for caching, the renderer multiplies the shading sample count at that hit by a cache bounce oversampling factor K: K light samples and K further bounce rays, averaged into the point. The value of K is derived from the user's shading sample count so that the seed pass stays cheap:</p>
+<pre><code>// seed pass budget
+wanted   = max(shadingSamples, 1) / 256      // seed undersampling
+perRay   = max(1, wanted)                    // first-hit branches per camera ray
+K        = max(1, wanted / perRay * 8)       // cache bounce oversampling</code></pre>
+    <p>With 64 shading samples per pixel, the seed pass traces one camera ray per pixel, one branch at the first hit and two sub-paths at the cached bounce. With 256 or more, it traces one branch and eight sub-paths. Below 256 the cache gets cheaper and noisier rather than the prepass getting slower.</p>
+    <p>Points are not inserted one by one. Each bucket collects its new points, and when the bucket's rays have all died the batch is converted to a compact colour format and added to the octree in one call. That is the whole synchronisation story: threads append batches, readers never block.</p>
+  </div>
+</section>
+
+<section class="band section" id="read">
+  <div class="reading">
+    <h2>Reading a point</h2>
+    <p>Before shading any hit, the tracer asks whether the cache can answer instead. The filters mirror the write side (same ray types, depth at least 1, same excluded surfaces), without the once-per-path rule: a path may read at any depth. Reads are disabled during the seed pass and silently fail while the cache is empty.</p>
+    <p>The search radius comes from the ray's footprint. A ray carries a base width and a growth rate per unit distance; the footprint at the hit is <code>width + t · spread</code>. The diffuse search radius is a quarter of that. A first bounce ray already has a wide cone, so it tolerates a point some distance away; deeper bounces are wider still. Subsurface uses a twentieth of the footprint.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 640 240" role="img" aria-label="A diffuse ray cone widens toward a wall. At the hit, the search radius is a quarter of the footprint. Three candidate points: one with an aligned normal is accepted, one with a tilted normal is pushed further away by the penalty, one facing away is rejected.">
+        <g fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="12">
+          <line x1="430" y1="30" x2="430" y2="220" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M40,124 L430,64 L430,184 Z" class="svg-accent" opacity="0.12"/>
+          <line x1="40" y1="124" x2="430" y2="124" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <text x="48" y="110" class="svg-muted">diffuse ray, footprint grows with distance</text>
+          <line x1="442" y1="64" x2="442" y2="184" stroke="currentColor" stroke-width="1" marker-start="url(#arr)" marker-end="url(#arr)"/>
+          <text x="452" y="128">footprint</text>
+          <circle cx="430" cy="124" r="30" fill="none" class="svg-accent-stroke" stroke-dasharray="4 3" stroke-width="1.2"/>
+          <text x="462" y="152" font-size="11">radius = ¼ footprint</text>
+          <!-- aligned candidate -->
+          <circle cx="430" cy="104" r="5" class="svg-cache"/>
+          <line x1="430" y1="104" x2="406" y2="104" stroke="currentColor" stroke-width="1.2" marker-end="url(#arr)"/>
+          <text x="398" y="92" text-anchor="end">aligned normal: distance as is</text>
+          <!-- tilted candidate -->
+          <circle cx="430" cy="146" r="5" class="svg-cache"/>
+          <line x1="430" y1="146" x2="410" y2="162" stroke="currentColor" stroke-width="1.2" marker-end="url(#arr)"/>
+          <text x="398" y="176" text-anchor="end">tilted: d² += r²·((1 − N·N′)·penalty)²</text>
+          <!-- rejected candidate -->
+          <circle cx="430" cy="206" r="5" class="svg-cache"/>
+          <line x1="430" y1="206" x2="454" y2="206" stroke="currentColor" stroke-width="1.2" marker-end="url(#arr)"/>
+          <line x1="422" y1="198" x2="438" y2="214" class="svg-bad" stroke-width="2"/>
+          <line x1="438" y1="198" x2="422" y2="214" class="svg-bad" stroke-width="2"/>
+          <text x="398" y="210" text-anchor="end">facing away (N·N′ ≤ 0.01): rejected</text>
+        </g>
+      </svg>
+      <figcaption>The nearest-point search is Euclidean with two amendments: misaligned normals inflate the distance, scaled by the local point density, and points facing the other way are never candidates.</figcaption>
+    </figure>
+
+    <p>On a hit, the shader is not run at all. The cached radiance becomes an <strong>emission closure</strong> scaled by the ray's throughput, one per light category so that per-light AOVs stay correct, and if the cached point was not opaque a transparency closure continues the ray through the surface. On a miss, the tracer falls through to ordinary shading. Coverage is therefore never interpolated: a pixel's indirect light is a mixture of reused points and freshly traced paths, in whatever proportion the cache density allows.</p>
+    <div class="note">The octree stores colours in a 32-bit HSV encoding and positions as floats. A point costs a few dozen bytes; a production frame holds hundreds of thousands to a few million points, which is why the write filter and the 1/250 progressive rate matter.</div>
+  </div>
+</section>
+
+<section class="band section" id="specular">
+  <div class="reading">
+    <h2>Specular surfaces and specular rays</h2>
+    <p>The cache keys on the <strong>type of the ray</strong>, not on the surface it lands on. Both filters start with the same test: the incident ray must be diffuse or subsurface. A reflection or refraction ray never reads and never writes, whatever it hits. Its footprint is narrow and what it sees is specific to its direction; storing that under a position and a normal would be meaningless.</p>
+    <p>Three situations follow from this rule, and the lab's tall box is a perfect mirror so you can see all three.</p>
+    <ol>
+      <li><strong>The camera sees a mirror.</strong> The reflected ray is specular, so whatever it hits is shaded by brute force at depth 1: the reflection of the wall gets exact direct lighting and exact texture. The diffuse bounce rays leaving that reflected wall are ordinary diffuse rays at depth 2, and they read and write the cache like any other. In the coverage view the mirror shows a dark hole only because coverage counts the first diffuse bounce; the reflection's indirect light still comes from the cache.</li>
+      <li><strong>A diffuse ray lands on glass.</strong> Both the write filter and the read filter refuse a hit whose shader group is flagged refractive. The flag is earned the first time a shader emits a refraction closure and sticks for the rest of the frame. Glass is where directional content is strongest; a cached value there would smear refracted images into blotches.</li>
+      <li><strong>A diffuse ray lands on a mirror or glossy surface.</strong> Nothing in the filters excludes it. The point is written like any other and the specular child ray inherits the cache entry, so the stored value is the reflection along the writer's direction. A later reader arriving from another direction receives it anyway. The error is accepted because the diffuse lobe that asked for it integrates over a hemisphere: averaged over many points and many readers, a mirror contributes roughly the mean of its surroundings.</li>
+    </ol>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 760 300" role="img" aria-label="Left: a camera ray hits a mirror, the specular reflection ray reaches the ceiling without touching the cache, and the diffuse bounce leaving the ceiling writes a cache point at depth 2. Right: a diffuse ray landing on glass is refused by the cache; a diffuse ray landing on a mirror writes a point that stores the reflection along that direction, and the specular child that finds the light is a caustic path handled outside the cache.">
+        <g fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="12">
+          <text x="30" y="26" font-size="13" font-weight="500">Camera sees a mirror</text>
+          <line x1="120" y1="50" x2="350" y2="50" stroke="currentColor" stroke-width="1.5"/>
+          <line x1="350" y1="50" x2="350" y2="250" stroke="currentColor" stroke-width="1.5"/>
+          <line x1="170" y1="230" x2="300" y2="100" stroke="currentColor" stroke-width="3"/>
+          <text x="160" y="252" class="svg-muted">mirror</text>
+          <polygon points="30,152 48,160 48,168 30,176" fill="currentColor"/>
+          <line x1="48" y1="164" x2="236" y2="164" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <text x="90" y="152" class="svg-muted">camera ray</text>
+          <circle cx="236" cy="164" r="4.5" class="svg-accent"/>
+          <line x1="236" y1="164" x2="236" y2="50" stroke="currentColor" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#arr)"/>
+          <text x="228" y="108" text-anchor="end">specular ray</text>
+          <text x="228" y="124" text-anchor="end" class="svg-muted">no read, no write</text>
+          <circle cx="236" cy="50" r="4.5" class="svg-accent"/>
+          <text x="236" y="40" text-anchor="middle" class="svg-muted">exact shading, depth 1</text>
+          <line x1="236" y1="50" x2="350" y2="130" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <circle cx="350" cy="130" r="7" class="svg-cache"/>
+          <text x="340" y="206" text-anchor="end">diffuse, depth 2:</text>
+          <text x="340" y="222" text-anchor="end">cache as usual</text>
+          <line x1="342" y1="194" x2="350" y2="140" stroke="currentColor" stroke-width="1" class="svg-muted-stroke"/>
+
+          <g transform="translate(400,0)">
+            <text x="30" y="26" font-size="13" font-weight="500">Diffuse ray lands on specular</text>
+            <line x1="30" y1="250" x2="340" y2="250" stroke="currentColor" stroke-width="1.5"/>
+            <rect x="134" y="54" width="80" height="14" rx="2" class="svg-surface" stroke="currentColor"/>
+            <text x="174" y="48" text-anchor="middle" class="svg-muted" font-size="11">light</text>
+            <circle cx="70" cy="150" r="24" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <text x="70" y="154" text-anchor="middle" class="svg-muted" font-size="11">glass</text>
+            <line x1="40" y1="250" x2="58" y2="172" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+            <line x1="50" y1="164" x2="66" y2="180" class="svg-bad" stroke-width="2"/>
+            <line x1="66" y1="164" x2="50" y2="180" class="svg-bad" stroke-width="2"/>
+            <text x="30" y="96" font-size="11">refractive: never</text>
+            <text x="30" y="110" font-size="11">read nor written</text>
+            <line x1="190" y1="110" x2="190" y2="200" stroke="currentColor" stroke-width="3"/>
+            <text x="198" y="206" class="svg-muted">mirror</text>
+            <line x1="130" y1="250" x2="190" y2="160" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+            <circle cx="190" cy="160" r="7" class="svg-cache"/>
+            <line x1="190" y1="160" x2="176" y2="70" stroke="currentColor" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#arr)"/>
+            <text x="198" y="150" font-size="11">written: stores this</text>
+            <text x="198" y="164" font-size="11">direction's reflection</text>
+            <text x="198" y="90" font-size="11" class="svg-muted">specular child → light:</text>
+            <text x="198" y="104" font-size="11" class="svg-muted">caustic path, see below</text>
+            <text x="120" y="274" font-size="11" class="svg-muted">diffuse rays from the floor</text>
+          </g>
+        </g>
+      </svg>
+      <figcaption>Specular rays pass through the cache logic untouched in both directions. The only surface-based exclusion is the refractive flag; a mirror hit by a diffuse ray is cached, direction and all.</figcaption>
+    </figure>
+
+    <h3>Caustic paths</h3>
+    <p>A diffuse bounce that reflects off the mirror and finds the light is a caustic path. Pure path tracing samples it badly: rare hits with large values. Through the cache it degrades differently: a mirror point stores what one writer's direction saw, so readers receive the local average of the caustic instead of their own share of it. The energy is conserved but the shape is smeared, and a point that happened to see the light is reused by every reader nearby.</p>
+    <p>The production tracer keeps caustics out of the cache altogether. Emission found by a specular ray that descends from a diffuse bounce is clamped (the caustic clamp is 15 divided by the shading samples per camera ray, which at production settings removes almost all of it), and the energy is supplied instead by the photon caustic map, looked up only at diffuse depth 0, that is on directly visible surfaces, and never during the seed pass. The cache therefore never holds caustic energy from either source, and cached and brute-force images agree by construction.</p>
+    <p>The toy does the first half: a specular ray that descends from a diffuse bounce does not see the light, so the diffuse → mirror → light path contributes nothing in any mode. That is what a plain path tracer does, and it is why the four modes agree around the mirror. There is no photon map, so the caustic the mirror would throw onto the floor and the box top is simply absent. The mirror seen directly by the camera still shows the light, because that specular ray has no diffuse ancestor.</p>
+  </div>
+</section>
+
+<section class="band section" id="modes">
+  <div class="reading">
+    <h2>Batch mode and live mode</h2>
+    <p>The cache has three modes, set by the render driver rather than by the tracer: <code>seed</code>, <code>progressive</code> and <code>read</code>. Which sequence of modes a frame goes through depends on whether it is a batch render or an interactive one.</p>
+
+    <figure class="diagram">
+      <svg viewBox="0 0 760 230" role="img" aria-label="Two timelines. Batch: a seed pass that only writes, then final buckets that only read. Live: three progressive passes at 16, 8 and 4 pixel blocks that write a sampled fraction and read, then a final pass that only reads.">
+        <g font-family="IBM Plex Mono, monospace" font-size="12" fill="currentColor">
+          <text x="20" y="30" font-size="13" font-weight="500">Batch</text>
+          <rect x="90" y="44" width="150" height="40" rx="3" class="svg-cache-soft" stroke="currentColor"/>
+          <text x="165" y="61" text-anchor="middle">seed pass</text>
+          <text x="165" y="77" text-anchor="middle" font-size="11">write only</text>
+          <rect x="250" y="44" width="480" height="40" rx="3" class="svg-surface" stroke="currentColor"/>
+          <text x="490" y="61" text-anchor="middle">final buckets</text>
+          <text x="490" y="77" text-anchor="middle" font-size="11">read only · misses are traced</text>
+          <text x="90" y="104" class="svg-muted" font-size="11">1 camera ray/pixel · shading ÷ 256 · bounce × K</text>
+          <line x1="245" y1="40" x2="245" y2="92" stroke="currentColor" stroke-dasharray="3 3"/>
+          <text x="252" y="104" class="svg-muted" font-size="11">cache synced between peers · switch to read</text>
+
+          <text x="20" y="146" font-size="13" font-weight="500">Live</text>
+          <rect x="90" y="160" width="60" height="40" rx="3" class="svg-cache-soft" stroke="currentColor"/>
+          <text x="120" y="184" text-anchor="middle">16 px</text>
+          <rect x="156" y="160" width="76" height="40" rx="3" class="svg-cache-soft" stroke="currentColor"/>
+          <text x="194" y="184" text-anchor="middle">8 px</text>
+          <rect x="238" y="160" width="100" height="40" rx="3" class="svg-cache-soft" stroke="currentColor"/>
+          <text x="288" y="184" text-anchor="middle">4 px</text>
+          <rect x="348" y="160" width="382" height="40" rx="3" class="svg-surface" stroke="currentColor"/>
+          <text x="539" y="177" text-anchor="middle">final pass</text>
+          <text x="539" y="193" text-anchor="middle" font-size="11">read only</text>
+          <text x="90" y="220" class="svg-muted" font-size="11">progressive: write 1/250 of candidates (all while empty), read when possible</text>
+          <line x1="343" y1="156" x2="343" y2="208" stroke="currentColor" stroke-dasharray="3 3"/>
+          <text x="350" y="220" class="svg-muted" font-size="11">switch to read</text>
+        </g>
+      </svg>
+      <figcaption>Batch renders pay for the cache up front with a dedicated seed pass. Live renders fill it as a side effect of the coarse passes the viewer is already watching, then switch to read mode for the final pass. Any scene edit destroys the cache and restarts the sequence.</figcaption>
+    </figure>
+
+    <h3>Batch: seed, then read</h3>
+    <p>Before the first bucket of the real frame, the driver sets the cache to <code>seed</code> and runs a prepass over the whole image at one camera ray per pixel. Shading samples are divided by 256, so very few first bounces are traced, and the bounce that gets cached is oversampled by K. The prepass image is displayed as it comes in (that is the dim, grainy frame you see before buckets start), and its points are inserted bucket by bucket. In a cloud or collective render the caches of all peers are serialised and exchanged at this point, so every machine starts the real frame with the same cache. The driver then sets <code>read</code> and renders buckets at full quality. No point is ever written again for this frame.</p>
+
+    <h3>Live: progressive, then read</h3>
+    <p>An interactive session has no time for a prepass. The driver sets <code>progressive</code> and renders the usual coarse passes. In that mode the write filter keeps only a random 1/250 of diffuse candidates (1/20 for subsurface), which stops the cache from filling with redundant points while passes repeat over the same pixels. Reads are allowed as soon as the cache has anything in it, so the coarse passes get faster as they go. When the final full-resolution pass begins, the driver switches to <code>read</code>. The final pass is equivalent to a batch frame: wherever the cache is too sparse, rays are simply traced.</p>
+    <div class="note blue">Mode changes are a single shared variable guarded against redundant writes, because every bucket of the last pass asks for the switch. The switch to read mode also doubles as the moment the full-resolution environment sampler is installed after a progressive render.</div>
+  </div>
+</section>
+
+<section class="band section" id="tracer">
+  <div class="reading">
+    <h2>Inside a production tracer</h2>
+    <p>This is how the mechanism sits inside a real ray-stream path tracer: one that keeps rays in buffers, runs OSL shaders, and has no recursion stack to lean on. The toy follows the same steps in the same order; where it diverges, the difference is noted.</p>
+
+    <h3>State</h3>
+    <dl class="terms">
+      <dt>two caches</dt><dd>One point cache each for diffuse and subsurface, created with the tracer when caching is enabled and the matching bit of a type mask is set. (The mask has a third bit for an experimental hair cache, off by default and not covered here.)</dd>
+      <dt>cache mode</dt><dd><code>seed</code>, <code>progressive</code> or <code>read</code>, changed only by the render driver under a mutex, with a cheap early-out because every bucket of the final pass requests the same switch.</dd>
+      <dt>cache categories</dt><dd>One output mask per light category that must survive a cache read. The channel count is that number plus one when relighting is enabled; it sets the colour width of every point and of the octree.</dd>
+      <dt>per-ray cache entry</dt><dd>Index of the pending point this ray feeds, or none. Camera rays start with none. Copied to every hit the ray produces, including environment and volume hits.</dd>
+      <dt>per-hit flags</dt><dd>Refractive and transparent are set from the shader group when a hit is accepted, before shading, so that the cache filters can run without executing the shader.</dd>
+      <dt>per-bucket point list</dt><dd>The bucket's pending points, allocated from a fragment allocator sized for the channel count. Nothing reaches the shared octree before the bucket's rays are all dead.</dd>
+      <dt>a pending point</dt><dd>Position, normal, the saved parent weight, the transmission, the target cache and a variable-length array of accumulated colours, one per channel.</dd>
+    </dl>
+
+    <h3>One bucket, step by step</h3>
+    <figure class="diagram">
+      <svg viewBox="0 0 800 330" role="img" aria-label="Flow of one bucket: intersect a packet, try the cache for each hit; on a hit produce emission closures; otherwise shade, decide with the write filter whether to create a point, parse closures, accumulate emission into the point and reapply the parent weight, sample closures into new rays that inherit the cache entry, loop; when the buffers are empty, insert the batch into the octree.">
+        <g font-family="IBM Plex Mono, monospace" font-size="11" fill="currentColor">
+          <rect x="20" y="40" width="130" height="40" rx="3" class="svg-surface" stroke="currentColor"/>
+          <text x="85" y="64" text-anchor="middle">intersect packet</text>
+          <line x1="150" y1="60" x2="190" y2="60" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <rect x="190" y="40" width="200" height="40" rx="3" class="svg-surface" stroke="currentColor"/>
+          <text x="290" y="57" text-anchor="middle">try the cache</text>
+          <text x="290" y="72" text-anchor="middle" class="svg-muted">read filter + nearest point</text>
+          <line x1="390" y1="60" x2="430" y2="60" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <text x="398" y="52" class="svg-muted">hit</text>
+          <rect x="430" y="40" width="200" height="40" rx="3" class="svg-cache-soft" stroke="currentColor"/>
+          <text x="530" y="57" text-anchor="middle">emission closure(s)</text>
+          <text x="530" y="72" text-anchor="middle" class="svg-muted">+ transparent, no shader</text>
+          <line x1="290" y1="80" x2="290" y2="120" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <text x="297" y="104" class="svg-muted">miss</text>
+          <rect x="190" y="120" width="200" height="54" rx="3" class="svg-surface" stroke="currentColor"/>
+          <text x="290" y="138" text-anchor="middle">run the shader</text>
+          <text x="290" y="153" text-anchor="middle">write filter → new point</text>
+          <text x="290" y="167" text-anchor="middle" class="svg-muted">save weight, set w = 1, × K</text>
+          <line x1="390" y1="147" x2="430" y2="147" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <rect x="430" y="120" width="200" height="54" rx="3" class="svg-surface" stroke="currentColor"/>
+          <text x="530" y="138" text-anchor="middle">parse closures</text>
+          <text x="530" y="153" text-anchor="middle" class="svg-muted">transparency → point</text>
+          <text x="530" y="167" text-anchor="middle" class="svg-muted">closures</text>
+          <line x1="630" y1="60" x2="670" y2="60" stroke="currentColor" stroke-width="1.5"/>
+          <line x1="630" y1="147" x2="670" y2="147" stroke="currentColor" stroke-width="1.5"/>
+          <line x1="670" y1="60" x2="670" y2="220" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <rect x="300" y="220" width="480" height="54" rx="3" class="svg-surface" stroke="currentColor"/>
+          <text x="540" y="238" text-anchor="middle">emission: point += E · w ; E · w · w_parent → pixel</text>
+          <text x="540" y="253" text-anchor="middle">sample closures → child rays inherit the entry</text>
+          <text x="540" y="267" text-anchor="middle" class="svg-muted">transparency rays copy the parent ray's instead</text>
+          <path d="M300,247 L85,247 L85,80" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arr)"/>
+          <text x="90" y="150" class="svg-muted">new rays,</text>
+          <text x="90" y="164" class="svg-muted">until the</text>
+          <text x="90" y="178" class="svg-muted">buffers</text>
+          <text x="90" y="192" class="svg-muted">are empty</text>
+          <rect x="20" y="290" width="340" height="30" rx="3" class="svg-cache-soft" stroke="currentColor"/>
+          <text x="190" y="309" text-anchor="middle">convert to HSV32 → insert batch into the octree</text>
+          <line x1="85" y1="247" x2="85" y2="290" stroke="currentColor" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+          <text x="95" y="283" class="svg-muted" font-size="10">bucket done</text>
+        </g>
+      </svg>
+      <figcaption>The cache touches four places in the bucket loop: before shading (read), right after shading (write decision), at every emission closure (accumulate) and once per bucket (insert).</figcaption>
+    </figure>
+
+    <ol>
+      <li><strong>Intersection.</strong> A packet of rays is traced. Each hit copies the cache entry from its ray and gets its material flags from the shader group.</li>
+      <li><strong>Read attempt.</strong> The cache is consulted before the shader. The read filter picks a cache or none. The lookup normal is the normal of the side being looked at, the radius is the footprint <code>base width + distance · growth</code> times ¼ (diffuse) or 1/20 (subsurface). On success the shader is skipped: one emission closure per light category is built from the decoded colours, multiplied by the ray's output weight and masked by the ray's outputs, plus a transparent closure if the stored transmission is not black. Hits and misses are counted per cache in the thread statistics.</li>
+      <li><strong>Shading and write decision.</strong> On a miss, the shader runs. Then the write filter decides. If it returns a cache: the shading oversampling is multiplied by the cache bounce oversampling, a pending point is constructed (which saves the ray's output weight and resets it to one), the hit's cache entry is set to its index, and the pointer that receives the shader's transparency is redirected into the point.</li>
+      <li><strong>Emission.</strong> For every emission closure of a hit with a cache entry: the closure weight is accumulated into the point under the matching categories (or routed through deferred relighting contributions when the ray belongs to a relighting pass), and then multiplied by the saved parent weight before the usual clamping and output. Volume emission along a ray with a cache entry is accumulated the same way, which is how indirect volume incandescence enters the cache.</li>
+      <li><strong>New rays.</strong> A child ray copies the hit's cache entry. A transparency ray copies the parent ray's entry instead of the hit's: a transparency ray spawned at the point being cached is too view dependent to store and would be traced again in read mode anyway, while transparency met deeper in the sub-paths is legitimately part of the point's colour. Rays that skip caching this way get the parent weight reapplied so the prepass image stays correct. Subsurface exits similarly fold the random-walk transmission into the saved parent weight instead of into the closures, so a cached exit stores irradiance independent of the path that reached it.</li>
+      <li><strong>Insertion.</strong> When the bucket's buffers are empty, relighting contributions that were deferred are flushed into their points, then the list is split by target cache, each colour is converted to HSV32 and one batch per cache is appended to its octree.</li>
+    </ol>
+
+    <h3>Sampling in the seed pass</h3>
+    <p>The seed pass always uses one pixel sample. The shading samples per camera ray become <code>max(1, max(shading, pixel) / 256)</code>, the cache bounce oversampling <code>max(1, wanted / actual · 8)</code>, and the indirect clamps scale with the resulting sample count so that clamping bias does not depend on the pass. Volumes get the same ÷256 treatment, the per-volume-depth sample boost is disabled, caustic photon lookups are skipped, and work sharing between threads is turned off while the cache is being filled.</p>
+
+    <h3>The point cache</h3>
+    <p>An octree whose structure does not depend on insertion order: the root box grows by doubling toward the side that needs it (a <code>[−1/3, 2/3]</code> scheme), so two renders that insert the same points in a different order build the same tree. Leaves hold 16 points in parallel arrays (position, normal, transmission, colours with the cache's colour width). Inner nodes hold eight child pointers and a small set of mutexes used only by writers. Readers never lock: the root and leaves are published through hazard pointers, and a reader that catches a leaf in the middle of being split simply retries, which should happen at most once per thread per render.</p>
+    <p>The nearest-point search descends to the leaf that should contain the query without evaluating distances, searches it, then walks back up visiting the seven sibling subtrees at each level, pruned by the best distance found so far. The leaf scan applies the normal penalty using <code>leaf size² / points in leaf</code> as the density estimate, rejects normals past 89 degrees, and keeps one point (or a heap of several, for callers that want more). Colours are HSV32: eight bits of hue, eight of saturation, a 16-bit float value. The cache can be serialised leaf by leaf and merged from another machine's archive, which is how peers of a distributed render share the seed pass.</p>
+
+    <h3>Lifecycle</h3>
+    <p>The caches are created with the tracer. Any scene edit deletes and recreates both, so an interactive session always restarts from an empty cache in progressive mode. After the seed pass of a distributed render the caches are serialised, exchanged and merged before the final pass. Per-cache hit and miss counts are reported in the render statistics.</p>
+  </div>
+</section>
+
+<section class="band section" id="caches">
+  <div class="reading">
+    <h2>The two caches</h2>
+    <p>Diffuse and subsurface share the storage class, the mode machinery and the once-per-path rule, and differ in what a point means and how it is found. The table is the complete set of per-cache rules.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th></th><th>Diffuse</th><th>Subsurface</th></tr></thead>
+        <tbody>
+          <tr><td>Enable bit in the type mask</td><td>0, on by default</td><td>1, on by default</td></tr>
+          <tr><td>Incident ray type</td><td>diffuse</td><td>subsurface</td></tr>
+          <tr><td>Where a point is written</td><td>Any accepted surface hit at depth ≥ 1</td><td>Only the exit point of the random walk, as reported by its exit test under a single-sided assumption</td></tr>
+          <tr><td>Stored orientation</td><td>Normal of the viewed side</td><td>Normal of the viewed side</td></tr>
+          <tr><td>Stored value</td><td>Outgoing radiance, direct and indirect</td><td>Irradiance at the exit, with the last step's transmission moved into the parent weight</td></tr>
+          <tr><td>Progressive write rate</td><td>1/250</td><td>1/20</td></tr>
+          <tr><td>Search radius</td><td>¼ footprint</td><td>1/20 footprint</td></tr>
+          <tr><td>Orientation penalty</td><td>1</td><td>1</td></tr>
+          <tr><td>Seed pass sampling</td><td>K sub-paths at the cached bounce</td><td>Same; subsurface rays never share volume data because of it</td></tr>
+          <tr><td>Exclusions</td><td>Environment, lights, refractive shaders, volumes, transparent particle clouds, shadow matte and non-global relighting passes</td><td>All of the GI list, plus nothing after an <code>exitsubsurface</code> event: no read because the cache is too sparse there and the footprint too wide, no write because it would never be read</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><strong>Why subsurface caches only the exit point.</strong> The random walk is a chain of subsurface rays inside the medium. Caching an interior scattering event would store a value that depends on how far the walk still had to go. The exit is where the walk becomes a surface quantity again, the irradiance that lights the dipole, so that is the only hit the write filter accepts. Once a walk has exited, the path is flagged and the cache is out of the picture for the rest of it. The failure that motivated this: a backlit model with folds, where two subsurface walks separated viewer from light, read wrong cache data and changed the image visibly.</p>
+    <p><strong>Transparency.</strong> Every cache stores the surface transmission alongside the light. On a read, a non-black transmission becomes a transparent closure, so the ray continues through the surface as it would have after shading. Clouds of transparent particles are excluded from both caches because this does not work well for them, an acknowledged workaround.</p>
+    <p><strong>Relighting and light categories.</strong> A point holds one colour per light category the frame outputs, plus a prelit channel when relighting is on. Reads rebuild one emission closure per category with the proper output mask, so per-light AOVs stay separable through a cache hit. Rays that belong to a relighting pass contributing to a single light are refused on both sides, because the cache must contain samples from the whole scene.</p>
+  </div>
+</section>
+
+<section class="lab band" id="lab">
+  <div class="wide">
+    <div class="eyebrow">Live lab</div>
+    <h2>Render the Cornell box in all four modes</h2>
+    <p class="lede">The same JavaScript path tracer, 160 × 160 pixels, in batch or live mode, with or without the cache. The tall box is a perfect mirror; a checkerboard wall that only the camera cannot see gives it something to reflect. Watch the phases, then compare the error-versus-time curves below.</p>
+
+    <div class="lab-grid">
+      <div class="viewport">
+        <div class="canvas-frame"><canvas id="lab-canvas" aria-label="Rendered Cornell box"></canvas></div>
+        <div class="phase-strip">
+          <span class="pill" id="phase" data-state="idle">Idle</span>
+          <span id="phase-mode"></span>
+        </div>
+        <div class="stats" aria-live="polite">
+          <div class="stat"><div class="k">elapsed</div><div class="v"><span id="st-time">0.00</span><small>s</small></div></div>
+          <div class="stat"><div class="k">camera paths</div><div class="v"><span id="st-paths">0</span><small>/s</small></div></div>
+          <div class="stat"><div class="k">ray casts</div><div class="v"><span id="st-rays">0</span><small>M/s</small></div></div>
+          <div class="stat"><div class="k">total casts</div><div class="v"><span id="st-total-rays">0</span></div></div>
+          <div class="stat"><div class="k">shader calls</div><div class="v"><span id="st-shaded">0</span></div></div>
+          <div class="stat"><div class="k">cache points</div><div class="v"><span id="st-points">—</span></div></div>
+          <div class="stat"><div class="k">hit rate</div><div class="v"><span id="st-hit">—</span></div></div>
+          <div class="stat"><div class="k">RMSE now</div><div class="v"><span id="st-rmse">—</span></div></div>
+        </div>
+        <p class="warn" id="ref-note" hidden>The reference image did not load, so error curves are unavailable. Run <code>node tools/make_reference.js</code> to regenerate it.</p>
+        <p class="warn" id="worker-note" hidden></p>
+      </div>
+
+      <form class="controls" id="lab-controls" onsubmit="return false">
+        <div class="control-group">
+          <div class="eyebrow">Mode</div>
+          <div class="seg" role="radiogroup" aria-label="Render mode">
+            <label><input type="radio" name="mode" value="batch" id="mode-batch" checked><span>Batch</span></label>
+            <label><input type="radio" name="mode" value="live" id="mode-live"><span>Live</span></label>
+          </div>
+          <div class="seg" role="radiogroup" aria-label="Cache">
+            <label><input type="radio" name="cache" value="off" id="cache-off" checked><span>No cache</span></label>
+            <label><input type="radio" name="cache" value="on" id="cache-on"><span>Diffuse ray cache</span></label>
+          </div>
+          <div class="buttons">
+            <button type="button" class="primary" id="run">Run</button>
+            <button type="button" id="run-all">Run all four</button>
+            <button type="button" id="stop" disabled>Stop</button>
+            <button type="button" id="clear">Clear results</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="eyebrow">View</div>
+          <div class="seg" role="radiogroup" aria-label="View">
+            <label><input type="radio" name="view" value="beauty" id="view-beauty" checked><span>Beauty</span></label>
+            <label><input type="radio" name="view" value="coverage" id="view-coverage"><span>Cache coverage</span></label>
+            <label><input type="radio" name="view" value="points" id="view-points"><span>Cache points</span></label>
+          </div>
+          <div class="hint">Coverage: fraction of first-bounce rays answered by the cache, dark to amber. Points: stored radiance, drawn where the camera can see it.</div>
+        </div>
+
+        <div class="control-group">
+          <div class="eyebrow">Sampling</div>
+          <div class="row"><label for="pixel-samples">Pixel samples</label>
+            <select id="pixel-samples"><option>1</option><option>2</option><option>4</option><option selected>8</option><option>16</option></select></div>
+          <div class="row"><label for="shading-samples">Shading samples</label>
+            <select id="shading-samples"><option>16</option><option>32</option><option>64</option><option selected>128</option><option>256</option><option>512</option></select></div>
+          <div class="row"><label for="shading-cost">Shading cost</label>
+            <select id="shading-cost"><option value="0">free</option><option value="1">1 × ray cast</option><option value="4" selected>4 × ray cast</option><option value="16">16 × ray cast</option><option value="64">64 × ray cast</option></select></div>
+          <div class="hint">Synthetic work done once per shader call, measured in scene intersections. A cache hit skips the shader. Production shading costs tens of ray casts.</div>
+          <div class="row"><label for="workers">Worker threads</label><select id="workers"></select></div>
+          <div class="derived" id="derived"></div>
+        </div>
+
+      </form>
+    </div>
+
+    <div class="chart-block">
+      <div class="chart-head">
+        <h3>Error against the reference over time</h3>
+        <div class="legend" aria-hidden="true">
+          <span style="--c: var(--series-1)">batch, no cache</span>
+          <span style="--c: var(--series-2)">batch + cache</span>
+          <span style="--c: var(--series-3)">live, no cache</span>
+          <span style="--c: var(--series-4)">live + cache</span>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="chart" role="img" aria-label="Root mean square error of the displayed image against a 4096 sample reference, as a function of wall-clock time, one line per mode."></canvas>
+        <div class="tooltip" id="chart-tip" hidden></div>
+      </div>
+      <p class="hint" style="color:var(--muted);font-size:.85rem;margin-top:.6rem">Error is measured on the displayed image, in display space, against a 4096 camera rays per pixel brute-force render. Unrendered pixels count as black, which is what the viewer sees. The dashed vertical line on a batch + cache run marks the end of the seed pass. Cached runs level off slightly above the brute-force curves: that gap is the cache's bias.</p>
+      <div class="table-wrap results">
+        <table>
+          <thead><tr><th>Mode</th><th class="num">Total time</th><th class="num">Seed pass</th><th class="num">RMSE ≤ 0.05 at</th><th class="num">RMSE ≤ 0.025 at</th><th class="num">Final RMSE</th><th class="num">Ray casts</th><th class="num">Shader calls</th><th class="num">Cache points</th><th class="num">Hit rate</th></tr></thead>
+          <tbody id="results-body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <h3>What to look for</h3>
+    <ul>
+      <li><strong>Batch + cache</strong> shows the dim seed frame first, then buckets in read mode. Ray casts per bucket drop sharply because most first-bounce rays stop at a cached point. Switch to the coverage view to see which pixels were served.</li>
+      <li><strong>Live + cache</strong> starts no faster than live without the cache, because the cache is empty. The coarse passes write a sampled fraction and start reading immediately; by the final pass the hit rate is high. The cache points view shows the sparse progressive cache against the dense seed-pass one.</li>
+      <li><strong>The plateau.</strong> Both cached curves level off above the brute-force curves, because the nearest-point reuse is an approximation. Raise K or lower the search radius and the plateau drops, at the cost of seed time or hit rate.</li>
+      <li><strong>The mirror.</strong> Its pixels are always brute force at depth 1, so the reflected checkerboard converges at the no-cache rate in every mode. In the coverage view the mirror is dark for that reason. The floor and walls around it receive its reflection through cached points that each remember one direction, as described in the specular section. Caustic paths are cut in every mode, so there are no fireflies to freeze into points.</li>
+      <li><strong>Threads.</strong> Change the worker count and run again. Points written by one worker are broadcast to all others when the bucket finishes, which is also how a distributed render synchronises its peers after the prepass.</li>
+      <li><strong>Shading cost.</strong> A cache hit saves a shader call and everything below it. The toy's real shading is a Lambert lobe and one light sample, about as cheap as the lookup that replaces it, so with <em>Shading cost</em> set to free the wall-clock gain comes only from the shorter paths. In production a shader call runs OSL networks, texture lookups and a light sampler over many lights, costing tens of ray casts. Raise the cost to 16 or 64 and run all four again: the shader-call column is what the cache is really buying, and the time curves separate accordingly. The error side transfers regardless: each cached point averages K sub-paths, so a read is worth K fresh paths.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="band section" id="mapping">
+  <div class="reading">
+    <h2>The toy versus production</h2>
+    <p>The lab renderer keeps the decisions and the constants of the production implementation and drops everything that is not about the cache. The correspondence:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Aspect</th><th>Production tracer</th><th>Lab renderer</th></tr></thead>
+        <tbody>
+          <tr><td>Caches</td><td>Two: diffuse and subsurface, selected by a type mask.</td><td>Diffuse only.</td></tr>
+          <tr><td>Storage</td><td>Lock-free octree, 16-point leaves, HSV32 colours, per-category channels.</td><td>Uniform grid, flat typed arrays, RGB floats.</td></tr>
+          <tr><td>Seed undersampling</td><td>shading samples ÷ 256</td><td>same</td></tr>
+          <tr><td>Cache bounce oversampling</td><td>K = max(1, wanted / perRay × 8)</td><td>same</td></tr>
+          <tr><td>Progressive write rate</td><td>1/250 diffuse, 1/20 SSS; always while empty</td><td>1/250; always while empty</td></tr>
+          <tr><td>Search radius</td><td>¼ footprint diffuse, 1/20 SSS</td><td>¼ footprint</td></tr>
+          <tr><td>Normal penalty</td><td>d² += density⁻¹ · ((1 − N·N′) · penalty)², penalty 1; reject N·N′ ≤ 0.01</td><td>same formula with the grid cell as density estimate</td></tr>
+          <tr><td>Once per path</td><td>A per-ray cache entry index blocks descendants</td><td><code>ancestorCached</code> flag in the recursion</td></tr>
+          <tr><td>Weight handling</td><td>Parent weight saved in the point, reapplied on output</td><td>Implicit: the recursion returns Lo</td></tr>
+          <tr><td>Insertion</td><td>End of each bucket</td><td>End of each tile job, broadcast to all workers</td></tr>
+          <tr><td>Shading samples</td><td>First-hit branching, per camera ray = shading ÷ pixel samples</td><td>same</td></tr>
+          <tr><td>Specular rays</td><td>Never read or write (ray type filter)</td><td>same</td></tr>
+          <tr><td>Refractive surfaces</td><td>Diffuse rays landing on a refractive shader never read or write</td><td>No glass in the scene</td></tr>
+          <tr><td>Reflective surfaces</td><td>Cached like any surface; the specular child feeds the point</td><td>same</td></tr>
+          <tr><td>Caustic paths</td><td>Clamped at 15 ÷ shading samples per camera ray; energy from the photon map at diffuse depth 0 only</td><td>Cut to zero after a diffuse bounce; no photon map, so no caustic</td></tr>
+          <tr><td>Direct lighting</td><td>Light sampler with MIS, shadow rays</td><td>One uniform area-light sample per branch, no MIS</td></tr>
+          <tr><td>Shader call</td><td>OSL network, textures, light sampling over all lights</td><td>Synthetic: a chosen number of scene intersections per call</td></tr>
+          <tr><td>Transmission</td><td>Cached, re-emitted as a transparency closure</td><td>Not modelled: the box is opaque</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>The toy's recursive formulation is the one thing a new renderer team should not copy blindly. A ray-stream tracer needs the explicit weight trick described above, and needs the cache entry index on every ray so that emission found deep in the path can find its way back to the point that will be stored.</p>
+  </div>
+</section>
+
+</main>
+
+<footer class="band site-footer">
+  <div class="reading">Written for a renderer team as living documentation. The production behaviour described here is that of a shipping path tracer; the constants are its real ones.</div>
+</footer>
+
+<script src="js/tracer.js"></script>
+<script src="js/reference.js"></script>
+<script src="js/lab.js"></script>
+<script>
+  /* Highlight the section in view. */
+  (function () {
+    var links = document.querySelectorAll('.site-nav a');
+    var map = {};
+    links.forEach(function (a) { map[a.getAttribute('href').slice(1)] = a; });
+    if (!('IntersectionObserver' in window)) return;
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting) {
+          links.forEach(function (a) { a.removeAttribute('aria-current'); });
+          var a = map[e.target.id]; if (a) a.setAttribute('aria-current', 'true');
+        }
+      });
+    }, { rootMargin: '-40% 0px -55% 0px' });
+    Object.keys(map).forEach(function (id) { var el = document.getElementById(id); if (el) io.observe(el); });
+  })();
+</script>
+</body>
+</html>
